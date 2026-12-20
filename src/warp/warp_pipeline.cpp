@@ -17,7 +17,6 @@ namespace {
 constexpr float kPi = 3.14159265359f;
 
 // Pass 1: Fast GPU Block-Matching Optical Flow Compute Shader (1/8 resolution)
-// Computes per-block motion vector (dx, dy in full-res pixels) from prev -> curr.
 const char* kFlowShader = R"HLSL(
 cbuffer FlowCB : register(b0)
 {
@@ -48,7 +47,6 @@ void FlowCS(uint3 dtid : SV_DispatchThreadID)
     int2 maxP = int2(gWidth - 1, gHeight - 1);
     int2 center = int2(dtid.x * 8 + 4, dtid.y * 8 + 4);
 
-    // 5-tap patch in prev frame
     float p0 = SampleLuma(gPrevTex, center, maxP);
     float p1 = SampleLuma(gPrevTex, center + int2(-3, -3), maxP);
     float p2 = SampleLuma(gPrevTex, center + int2( 3, -3), maxP);
@@ -58,7 +56,6 @@ void FlowCS(uint3 dtid : SV_DispatchThreadID)
     float bestSad = 1e9;
     float2 bestMv = float2(0.0, 0.0);
 
-    // Coarse search (step 6px, radius +-18px -> 7x7 = 49 candidates)
     for (int dy = -18; dy <= 18; dy += 6)
     {
         for (int dx = -18; dx <= 18; dx += 6)
@@ -79,7 +76,6 @@ void FlowCS(uint3 dtid : SV_DispatchThreadID)
         }
     }
 
-    // Fine refinement (+-2px step 2 -> 3x3)
     float2 coarse = bestMv;
     for (int fy = -2; fy <= 2; fy += 2)
     {
@@ -105,7 +101,7 @@ void FlowCS(uint3 dtid : SV_DispatchThreadID)
 }
 )HLSL";
 
-// Pass 2: Bidirectional Motion-Compensated Multi Frame Generation + Late-Stage Frame Warp
+// Pass 2: Multi Frame Generation + Reflex-2 Frame Warp + Live On-Screen Text HUD
 const char* kMfgWarpShader = R"HLSL(
 cbuffer MfgWarpCB : register(b0)
 {
@@ -113,14 +109,16 @@ cbuffer MfgWarpCB : register(b0)
     uint   gHeight;
     uint   gFlowW;
     uint   gFlowH;
-    float  gAlpha;          // Interpolation factor: 0 < alpha < 1 = generated frame, 1.0 = real frame
-    float  gShiftX;         // Fresh mouse yaw pixel shift
-    float  gShiftY;         // Fresh mouse pitch pixel shift
+    float  gAlpha;
+    float  gShiftX;
+    float  gShiftY;
     float  gTanHalfFovX;
     float  gTanHalfFovY;
-    uint   gWarpEnabled;    // 1 = Reflex-2 Frame Warp ON
-    uint   gMfgMultiplier;  // 1, 2, 3, or 4
-    uint   gShowIndicator;  // 1 = show top-left status bars
+    uint   gWarpEnabled;
+    uint   gMfgMultiplier;
+    uint   gShowIndicator;
+    uint   gBaseFps;
+    uint   gOutFps;
 };
 
 Texture2D<float4>   gPrevTex : register(t0);
@@ -156,6 +154,159 @@ float2 SampleFlowBilinear(float2 pos, float2 flowDims)
     return lerp(lerp(v00, v10, f.x), lerp(v01, v11, f.x), f.y);
 }
 
+// Compact 3x5 bitmap font packed into 15 bits (row-major, bit 14 = top-left)
+uint GlyphBits(uint c)
+{
+    if (c == 0)  return 0x7B6F; // 0
+    if (c == 1)  return 0x2492; // 1
+    if (c == 2)  return 0x73E7; // 2
+    if (c == 3)  return 0x73CF; // 3
+    if (c == 4)  return 0x5BC9; // 4
+    if (c == 5)  return 0x79CF; // 5
+    if (c == 6)  return 0x79EF; // 6
+    if (c == 7)  return 0x7249; // 7
+    if (c == 8)  return 0x7BEF; // 8
+    if (c == 9)  return 0x7BCF; // 9
+    if (c == 10) return 0x2BED; // A
+    if (c == 11) return 0x6BEF; // B
+    if (c == 12) return 0x7927; // C
+    if (c == 13) return 0x6B6E; // D
+    if (c == 14) return 0x79E7; // E
+    if (c == 15) return 0x79E4; // F
+    if (c == 16) return 0x796F; // G
+    if (c == 17) return 0x5BED; // H
+    if (c == 18) return 0x7497; // I
+    if (c == 19) return 0x4927; // L
+    if (c == 20) return 0x5F6D; // M
+    if (c == 21) return 0x7B6D; // N
+    if (c == 22) return 0x7B6F; // O
+    if (c == 23) return 0x7BE4; // P
+    if (c == 24) return 0x7BED; // R
+    if (c == 25) return 0x79CF; // S
+    if (c == 26) return 0x7492; // T
+    if (c == 27) return 0x5B6F; // U
+    if (c == 28) return 0x5B6A; // V
+    if (c == 29) return 0x5B7D; // W
+    if (c == 30) return 0x5AAD; // X
+    if (c == 31) return 0x0410; // :
+    if (c == 32) return 0x01C0; // -
+    if (c == 33) return 0x4544; // >
+    if (c == 34) return 0x2924; // (
+    if (c == 35) return 0x492A; // )
+    return 0; // space (99)
+}
+
+bool SampleChar(uint ch, uint lx, uint ly)
+{
+    if (lx >= 3 || ly >= 5 || ch == 99) return false;
+    uint bits = GlyphBits(ch);
+    uint shift = (4 - ly) * 3 + (2 - lx);
+    return ((bits >> shift) & 1u) != 0;
+}
+
+uint DigitOrSpace(uint val, uint place)
+{
+    if (place == 100) return (val >= 100) ? ((val / 100) % 10) : 99;
+    if (place == 10)  return (val >= 10)  ? ((val / 10) % 10)  : 99;
+    return val % 10;
+}
+
+float4 DrawHud(uint2 px, float4 bg)
+{
+    // HUD box: x in [16..316], y in [16..126]
+    if (px.x < 16 || px.x >= 316 || px.y < 16 || px.y >= 126)
+        return bg;
+
+    uint hx = px.x - 16;
+    uint hy = px.y - 16;
+
+    // 3px warm gold left accent bar
+    if (hx < 3)
+        return float4(0.79, 0.64, 0.32, 1.0);
+
+    // Dark charcoal translucent background
+    float4 col = lerp(bg, float4(0.08, 0.10, 0.14, 1.0), 0.84);
+
+    // Subtle 1px top/bottom/right border
+    if (hy == 0 || hy == 109 || hx == 299)
+        return float4(0.22, 0.27, 0.36, 1.0);
+
+    // 5 text rows, each 20px tall starting at y=10, 2x pixel scale (each char cell = 8px wide: 6px glyph + 2px gap)
+    if (hy >= 10 && hx >= 14)
+    {
+        uint row = (hy - 10) / 20;
+        uint ry = (hy - 10) % 20;
+        uint colIdx = (hx - 14) / 8;
+        uint rx = (hx - 14) % 8;
+
+        if (ry < 10 && rx < 6)
+        {
+            uint lx = rx / 2;
+            uint ly = ry / 2;
+            uint ch = 99;
+            float4 textCol = float4(0.95, 0.96, 0.98, 1.0);
+
+            if (row == 0)
+            {
+                // "OPENWARP  V03" (Gold header)
+                textCol = float4(0.90, 0.74, 0.38, 1.0);
+                uint line0[14] = {22,23,14,21,29,10,24,23,99,99,28,0,3,99};
+                if (colIdx < 14) ch = line0[colIdx];
+            }
+            else if (row == 1)
+            {
+                // "FPS: 030 -> 090"
+                uint b0 = DigitOrSpace(gBaseFps, 100), b1 = DigitOrSpace(gBaseFps, 10), b2 = DigitOrSpace(gBaseFps, 1);
+                uint o0 = DigitOrSpace(gOutFps, 100),  o1 = DigitOrSpace(gOutFps, 10),  o2 = DigitOrSpace(gOutFps, 1);
+                uint line1[16] = {15,23,25,31,99,b0,b1,b2,99,32,33,99,o0,o1,o2,99};
+                if (colIdx < 16) ch = line1[colIdx];
+                if (colIdx >= 12) textCol = float4(0.20, 0.90, 0.55, 1.0);
+            }
+            else if (row == 2)
+            {
+                // "MFG: 3X" (left) and "(F7)" (right, colIdx 24..27)
+                uint line2a[8] = {20,15,16,31,99,gMfgMultiplier,30,99};
+                if (colIdx < 8) { ch = line2a[colIdx]; if (colIdx == 5 || colIdx == 6) textCol = float4(0.95, 0.80, 0.35, 1.0); }
+                else if (colIdx >= 23 && colIdx < 27)
+                {
+                    uint key7[4] = {34,15,7,35};
+                    ch = key7[colIdx - 23];
+                    textCol = float4(0.65, 0.70, 0.78, 1.0);
+                }
+            }
+            else if (row == 3)
+            {
+                // "WARP: ON " or "WARP: OFF" + "(F9)"
+                uint line3On[10]  = {29,10,24,23,31,99,22,21,99,99};
+                uint line3Off[10] = {29,10,24,23,31,99,22,15,15,99};
+                if (colIdx < 10)
+                {
+                    ch = (gWarpEnabled != 0) ? line3On[colIdx] : line3Off[colIdx];
+                    if (colIdx >= 6) textCol = (gWarpEnabled != 0) ? float4(0.18, 0.88, 0.48, 1.0) : float4(0.95, 0.65, 0.22, 1.0);
+                }
+                else if (colIdx >= 23 && colIdx < 27)
+                {
+                    uint key9[4] = {34,15,9,35};
+                    ch = key9[colIdx - 23];
+                    textCol = float4(0.65, 0.70, 0.78, 1.0);
+                }
+            }
+            else if (row == 4)
+            {
+                // "HUD: F10   BASE: F6"
+                textCol = float4(0.62, 0.67, 0.75, 1.0);
+                uint line4[20] = {17,27,13,31,99,15,1,0,99,99,11,10,25,14,31,99,15,6,99,99};
+                if (colIdx < 20) ch = line4[colIdx];
+            }
+
+            if (SampleChar(ch, lx, ly))
+                return textCol;
+        }
+    }
+
+    return col;
+}
+
 [numthreads(8, 8, 1)]
 void MfgWarpCS(uint3 dtid : SV_DispatchThreadID)
 {
@@ -166,7 +317,6 @@ void MfgWarpCS(uint3 dtid : SV_DispatchThreadID)
     float2 flowDims = float2(gFlowW, gFlowH);
     float2 samplePos = float2(dtid.x, dtid.y);
 
-    // Step 1: Apply Reflex-2-style late-stage perspective rotational Frame Warp
     bool outOfBounds = false;
     if (gWarpEnabled != 0 && (abs(gShiftX) > 0.05 || abs(gShiftY) > 0.05))
     {
@@ -186,7 +336,6 @@ void MfgWarpCS(uint3 dtid : SV_DispatchThreadID)
                        samplePos.y < 0.0 || samplePos.y >= dims.y - 1.0);
     }
 
-    // Step 2: Motion-Compensated Multi Frame Generation (if alpha < 0.999)
     float4 color;
     if (gAlpha >= 0.999)
     {
@@ -195,7 +344,6 @@ void MfgWarpCS(uint3 dtid : SV_DispatchThreadID)
     else
     {
         float2 mv = SampleFlowBilinear(samplePos, flowDims);
-        // Bidirectional warp: prev moved forward by alpha*mv, curr moved backward by (1-alpha)*mv
         float4 cPrev = SampleBilinear(gPrevTex, samplePos - mv * gAlpha, dims);
         float4 cCurr = SampleBilinear(gCurrTex, samplePos + mv * (1.0 - gAlpha), dims);
         color = lerp(cPrev, cCurr, gAlpha);
@@ -210,15 +358,9 @@ void MfgWarpCS(uint3 dtid : SV_DispatchThreadID)
         color = lerp((b1 + b2) * 0.5, color, fade);
     }
 
-    // Subtle top-left status indicator bars (1 bar per MFG multiplier: 1x/2x/3x/4x)
-    // Green = Frame Warp ON, Cyan = Frame Warp OFF
-    if (gShowIndicator != 0 && dtid.y >= 12 && dtid.y < 22 && dtid.x >= 12 && dtid.x < 12 + gMfgMultiplier * 14)
+    if (gShowIndicator != 0)
     {
-        uint localX = (dtid.x - 12) % 14;
-        if (localX < 10)
-        {
-            color = (gWarpEnabled != 0) ? float4(0.13, 0.82, 0.42, 1.0) : float4(0.20, 0.72, 0.92, 1.0);
-        }
+        color = DrawHud(dtid.xy, color);
     }
 
     gOutTex[dtid.xy] = color;
@@ -245,6 +387,8 @@ struct MfgWarpCB {
     UINT warp_enabled;
     UINT mfg_multiplier;
     UINT show_indicator;
+    UINT base_fps;
+    UINT out_fps;
 };
 
 DXGI_FORMAT ToTypeless(DXGI_FORMAT fmt) {
@@ -304,7 +448,6 @@ bool WarpPipeline::Initialize(ID3D12Device* device, ID3D12CommandQueue* queue) {
     device_ = device;
     queue_ = queue;
 
-    // 1. Compile Optical Flow CS
     Microsoft::WRL::ComPtr<ID3DBlob> flow_blob, mfg_blob, err_blob;
     HRESULT hr = D3DCompile(kFlowShader, strlen(kFlowShader), "flow.hlsl", nullptr, nullptr,
                             "FlowCS", "cs_5_1", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &flow_blob, &err_blob);
@@ -314,7 +457,6 @@ bool WarpPipeline::Initialize(ID3D12Device* device, ID3D12CommandQueue* queue) {
         return false;
     }
 
-    // 2. Compile MFG + Frame Warp CS
     hr = D3DCompile(kMfgWarpShader, strlen(kMfgWarpShader), "mfg_warp.hlsl", nullptr, nullptr,
                     "MfgWarpCS", "cs_5_1", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &mfg_blob, &err_blob);
     if (FAILED(hr)) {
@@ -323,27 +465,17 @@ bool WarpPipeline::Initialize(ID3D12Device* device, ID3D12CommandQueue* queue) {
         return false;
     }
 
-    // 3. Flow Root Signature: b0 (4 uints), t0-t1 (prev/curr), u0 (flow_tex_)
     {
-        D3D12_DESCRIPTOR_RANGE r_srv{};
-        r_srv.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
-        r_srv.NumDescriptors = 2;
-        r_srv.BaseShaderRegister = 0;
-
-        D3D12_DESCRIPTOR_RANGE r_uav{};
-        r_uav.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
-        r_uav.NumDescriptors = 1;
-        r_uav.BaseShaderRegister = 0;
+        D3D12_DESCRIPTOR_RANGE r_srv{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 2, 0, 0, 0};
+        D3D12_DESCRIPTOR_RANGE r_uav{D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 0, 0};
 
         D3D12_ROOT_PARAMETER params[3]{};
         params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
         params[0].Constants = {0, 0, sizeof(FlowCB) / 4};
         params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
-
         params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
         params[1].DescriptorTable = {1, &r_srv};
         params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
-
         params[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
         params[2].DescriptorTable = {1, &r_uav};
         params[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
@@ -359,27 +491,17 @@ bool WarpPipeline::Initialize(ID3D12Device* device, ID3D12CommandQueue* queue) {
         if (FAILED(device_->CreateComputePipelineState(&pso_desc, IID_PPV_ARGS(&flow_pso_)))) return false;
     }
 
-    // 4. MFG + Warp Root Signature: b0 (12 values), t0-t2 (prev/curr/flow), u0 (out_uav_)
     {
-        D3D12_DESCRIPTOR_RANGE r_srv{};
-        r_srv.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
-        r_srv.NumDescriptors = 3;
-        r_srv.BaseShaderRegister = 0;
-
-        D3D12_DESCRIPTOR_RANGE r_uav{};
-        r_uav.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
-        r_uav.NumDescriptors = 1;
-        r_uav.BaseShaderRegister = 0;
+        D3D12_DESCRIPTOR_RANGE r_srv{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 3, 0, 0, 0};
+        D3D12_DESCRIPTOR_RANGE r_uav{D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 0, 0};
 
         D3D12_ROOT_PARAMETER params[3]{};
         params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
         params[0].Constants = {0, 0, sizeof(MfgWarpCB) / 4};
         params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
-
         params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
         params[1].DescriptorTable = {1, &r_srv};
         params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
-
         params[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
         params[2].DescriptorTable = {1, &r_uav};
         params[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
@@ -395,7 +517,6 @@ bool WarpPipeline::Initialize(ID3D12Device* device, ID3D12CommandQueue* queue) {
         if (FAILED(device_->CreateComputePipelineState(&pso_desc, IID_PPV_ARGS(&mfg_pso_)))) return false;
     }
 
-    // 5. Command infrastructure + 5-slot SRV/UAV heap
     if (FAILED(device_->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&cmd_alloc_)))) return false;
     if (FAILED(device_->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, cmd_alloc_.Get(), flow_pso_.Get(), IID_PPV_ARGS(&cmd_list_)))) return false;
     cmd_list_->Close();
@@ -410,7 +531,7 @@ bool WarpPipeline::Initialize(ID3D12Device* device, ID3D12CommandQueue* queue) {
     fence_event_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
 
     initialized_ = true;
-    Logger::Info("OpenWarp v0.2 Pipeline initialized (Optical Flow + Multi Frame Gen + Frame Warp).");
+    Logger::Info("OpenWarp v0.3 Pipeline initialized (Optical Flow + MFG + Frame Warp + Live HUD).");
     return true;
 }
 
@@ -473,24 +594,19 @@ bool WarpPipeline::EnsureResources(ID3D12Resource* backbuffer) {
     srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
     srv.Texture2D.MipLevels = 1;
 
-    // [0] prev_tex_ SRV
     device_->CreateShaderResourceView(prev_tex_.Get(), &srv, cpu);
     cpu.ptr += inc;
-    // [1] curr_tex_ SRV
     device_->CreateShaderResourceView(curr_tex_.Get(), &srv, cpu);
     cpu.ptr += inc;
-    // [2] flow_tex_ SRV
     D3D12_SHADER_RESOURCE_VIEW_DESC flow_srv = srv;
     flow_srv.Format = DXGI_FORMAT_R16G16_FLOAT;
     device_->CreateShaderResourceView(flow_tex_.Get(), &flow_srv, cpu);
     cpu.ptr += inc;
-    // [3] flow_tex_ UAV
     D3D12_UNORDERED_ACCESS_VIEW_DESC flow_uav{};
     flow_uav.Format = DXGI_FORMAT_R16G16_FLOAT;
     flow_uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
     device_->CreateUnorderedAccessView(flow_tex_.Get(), nullptr, &flow_uav, cpu);
     cpu.ptr += inc;
-    // [4] out_uav_ UAV
     D3D12_UNORDERED_ACCESS_VIEW_DESC out_uav_desc{};
     out_uav_desc.Format = view_fmt;
     out_uav_desc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
@@ -499,8 +615,6 @@ bool WarpPipeline::EnsureResources(ID3D12Resource* backbuffer) {
     width_ = w;
     height_ = h;
     format_ = fmt;
-    Logger::Info("OpenWarp allocated " + std::to_string(w) + "x" + std::to_string(h) +
-                 " MFG buffers + " + std::to_string(flow_w_) + "x" + std::to_string(flow_h_) + " optical flow grid.");
     return true;
 }
 
@@ -511,7 +625,6 @@ bool WarpPipeline::CaptureAndEstimateMotion(ID3D12Resource* backbuffer) {
     if (FAILED(cmd_alloc_->Reset())) return false;
     if (FAILED(cmd_list_->Reset(cmd_alloc_.Get(), flow_pso_.Get()))) return false;
 
-    // Copy backbuffer -> curr_tex_
     D3D12_RESOURCE_BARRIER pre[2] = {
         Barrier(backbuffer, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE),
         Barrier(curr_tex_.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST),
@@ -526,7 +639,6 @@ bool WarpPipeline::CaptureAndEstimateMotion(ID3D12Resource* backbuffer) {
     cmd_list_->ResourceBarrier(2, post_copy);
 
     if (has_prev_frame_) {
-        // Compute optical flow: prev_tex_ -> curr_tex_ into flow_tex_
         auto b_flow_uav = Barrier(flow_tex_.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                                   D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         cmd_list_->ResourceBarrier(1, &b_flow_uav);
@@ -561,6 +673,8 @@ bool WarpPipeline::RenderOutputFrame(ID3D12Resource* target_backbuffer,
                                      float alpha,
                                      float shift_x,
                                      float shift_y,
+                                     UINT base_fps,
+                                     UINT out_fps,
                                      const WarpConfig& cfg) {
     if (!initialized_ || !target_backbuffer) return false;
 
@@ -590,6 +704,8 @@ bool WarpPipeline::RenderOutputFrame(ID3D12Resource* target_backbuffer,
     cb.warp_enabled = cfg.enabled ? 1u : 0u;
     cb.mfg_multiplier = static_cast<UINT>(cfg.mfg_multiplier);
     cb.show_indicator = cfg.status_indicator ? 1u : 0u;
+    cb.base_fps = base_fps;
+    cb.out_fps = out_fps;
 
     ID3D12DescriptorHeap* heaps[] = {srv_uav_heap_.Get()};
     cmd_list_->SetDescriptorHeaps(1, heaps);
@@ -599,7 +715,6 @@ bool WarpPipeline::RenderOutputFrame(ID3D12Resource* target_backbuffer,
     cmd_list_->SetComputeRootDescriptorTable(2, gpu_out_uav);
     cmd_list_->Dispatch((width_ + 7) / 8, (height_ + 7) / 8, 1);
 
-    // Copy out_uav_ -> target_backbuffer
     D3D12_RESOURCE_BARRIER copy_barriers[2] = {
         Barrier(out_uav_.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
         Barrier(target_backbuffer, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST),

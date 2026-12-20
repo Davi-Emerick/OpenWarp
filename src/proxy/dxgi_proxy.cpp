@@ -274,34 +274,45 @@ private:
         bool can_interpolate = pipeline_.CaptureAndEstimateMotion(backbuffer.Get());
         int mult = std::clamp(g_config.mfg_multiplier, 1, 4);
 
-        // 2. Multi Frame Generation: synthesize (mult - 1) paced intermediate frames with Frame Warp
+        // Discard mouse delta already baked into the game's rendered frame so we NEVER double-rotate!
+        g_mouse.ConsumeDelta();
+
+        // 2. Multi Frame Generation: synthesize (mult - 1) paced intermediate frames.
+        //    Accumulate ONLY fresh sub-frame mouse movement captured *after* curr_tex_ was rendered.
+        float accum_sx = 0.0f;
+        float accum_sy = 0.0f;
         if (can_interpolate && mult > 1) {
             double pace_ms = std::clamp((smoothed_base_ms_ / static_cast<double>(mult)) * 0.55, 1.0, 12.0);
             for (int step = 1; step < mult; ++step) {
                 float alpha = static_cast<float>(step) / static_cast<float>(mult);
-                float sx = 0.0f, sy = 0.0f;
-                ComputeWarpShift(sx, sy);
+                if (pace_ms >= 2.0) {
+                    std::this_thread::sleep_for(std::chrono::microseconds(static_cast<int>(pace_ms * 1000.0)));
+                }
+                float dsx = 0.0f, dsy = 0.0f;
+                ComputeWarpShift(dsx, dsy);
+                accum_sx = std::clamp(accum_sx + dsx, -g_config.max_warp_pixels, g_config.max_warp_pixels);
+                accum_sy = std::clamp(accum_sy + dsy, -g_config.max_warp_pixels, g_config.max_warp_pixels);
 
                 UINT gen_idx = sc3_->GetCurrentBackBufferIndex();
                 Microsoft::WRL::ComPtr<ID3D12Resource> gen_bb;
                 if (SUCCEEDED(sc3_->GetBuffer(gen_idx, IID_PPV_ARGS(&gen_bb)))) {
-                    pipeline_.RenderOutputFrame(gen_bb.Get(), alpha, sx, sy, g_config);
+                    pipeline_.RenderOutputFrame(gen_bb.Get(), alpha, accum_sx, accum_sy, last_base_fps_, last_out_fps_, g_config);
                     CallRealPresent(0, 0, nullptr);
                     presented_frames_++;
-                }
-                if (pace_ms >= 2.0) {
-                    std::this_thread::sleep_for(std::chrono::microseconds(static_cast<int>(pace_ms * 1000.0)));
                 }
             }
         }
 
-        // 3. Present the real frame (alpha = 1.0) with fresh Reflex-2-style Frame Warp
-        float sx = 0.0f, sy = 0.0f;
-        ComputeWarpShift(sx, sy);
+        // 3. Present the real frame (alpha = 1.0) warped only by fresh post-render mouse delta
+        float final_dsx = 0.0f, final_dsy = 0.0f;
+        ComputeWarpShift(final_dsx, final_dsy);
+        accum_sx = std::clamp(accum_sx + final_dsx, -g_config.max_warp_pixels, g_config.max_warp_pixels);
+        accum_sy = std::clamp(accum_sy + final_dsy, -g_config.max_warp_pixels, g_config.max_warp_pixels);
+
         UINT final_idx = sc3_->GetCurrentBackBufferIndex();
         Microsoft::WRL::ComPtr<ID3D12Resource> final_bb;
         if (SUCCEEDED(sc3_->GetBuffer(final_idx, IID_PPV_ARGS(&final_bb)))) {
-            pipeline_.RenderOutputFrame(final_bb.Get(), 1.0f, sx, sy, g_config);
+            pipeline_.RenderOutputFrame(final_bb.Get(), 1.0f, accum_sx, accum_sy, last_base_fps_, last_out_fps_, g_config);
         }
         pipeline_.CommitFrameHistory();
 
@@ -309,15 +320,11 @@ private:
         real_frames_++;
         presented_frames_++;
 
-        // Periodic FPS telemetry in OpenWarp.log
+        // Rolling 0.5s live FPS update for on-screen HUD
         double since_log = std::chrono::duration<double>(now - last_log_time_).count();
-        if (since_log >= 2.5) {
-            int base_fps = static_cast<int>(std::round(real_frames_ / since_log));
-            int out_fps = static_cast<int>(std::round(presented_frames_ / since_log));
-            Logger::Info("Telemetry -> Base: " + std::to_string(base_fps) +
-                         " FPS | Output: " + std::to_string(out_fps) +
-                         " FPS (" + std::to_string(mult) + "x MFG, Warp=" +
-                         std::string(g_config.enabled ? "ON" : "OFF") + ")");
+        if (since_log >= 0.5) {
+            last_base_fps_ = static_cast<UINT>(std::round(real_frames_ / since_log));
+            last_out_fps_ = static_cast<UINT>(std::round(presented_frames_ / since_log));
             real_frames_ = 0;
             presented_frames_ = 0;
             last_log_time_ = now;
@@ -337,6 +344,8 @@ private:
     double smoothed_base_ms_ = 33.3;
     int real_frames_ = 0;
     int presented_frames_ = 0;
+    UINT last_base_fps_ = 30;
+    UINT last_out_fps_ = 90;
 };
 
 class OpenWarpFactory final : public IDXGIFactory7 {

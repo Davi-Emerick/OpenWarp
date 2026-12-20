@@ -30,6 +30,8 @@ public:
                            float alpha,
                            float shift_x,
                            float shift_y,
+                           UINT base_fps,
+                           UINT out_fps,
                            const WarpConfig& cfg);
 
     // Promotes curr_tex_ -> prev_tex_ after all frames for this cycle are presented.

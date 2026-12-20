@@ -109,30 +109,61 @@ struct SceneCB {
 float g_yaw = 0.0f;
 float g_pitch = 0.0f;
 int g_base_fps_cap = 30;  // Default 30 FPS base so 3x/4x Multi Frame Gen (90/120 FPS) pops immediately!
+bool g_mouse_locked = false;
+
+void SetMouseLock(HWND hwnd, bool lock) {
+    g_mouse_locked = lock;
+    if (lock) {
+        RECT rc;
+        GetClientRect(hwnd, &rc);
+        POINT tl{rc.left, rc.top}, br{rc.right, rc.bottom};
+        ClientToScreen(hwnd, &tl);
+        ClientToScreen(hwnd, &br);
+        RECT clip{tl.x, tl.y, br.x, br.y};
+        ClipCursor(&clip);
+        ShowCursor(FALSE);
+    } else {
+        ClipCursor(nullptr);
+        ShowCursor(TRUE);
+    }
+}
 
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
         case WM_DESTROY:
+            SetMouseLock(hwnd, false);
             PostQuitMessage(0);
+            return 0;
+        case WM_LBUTTONDOWN:
+            if (!g_mouse_locked) SetMouseLock(hwnd, true);
+            return 0;
+        case WM_KILLFOCUS:
+            if (g_mouse_locked) SetMouseLock(hwnd, false);
             return 0;
         case WM_KEYDOWN:
             if (wParam == VK_ESCAPE) {
+                SetMouseLock(hwnd, false);
                 PostQuitMessage(0);
-            } else if (wParam == VK_F8) {
-                g_base_fps_cap = (g_base_fps_cap == 30) ? 60 : 30;
+            } else if (wParam == VK_TAB) {
+                SetMouseLock(hwnd, !g_mouse_locked);
+            } else if (wParam == VK_F6) {
+                if (g_base_fps_cap == 30) g_base_fps_cap = 45;
+                else if (g_base_fps_cap == 45) g_base_fps_cap = 60;
+                else g_base_fps_cap = 30;
             }
             return 0;
         case WM_INPUT: {
+            if (!g_mouse_locked) return 0;
             UINT size = 0;
             if (GetRawInputData(reinterpret_cast<HRAWINPUT>(lParam), RID_INPUT, nullptr, &size, sizeof(RAWINPUTHEADER)) == 0 && size <= 512) {
                 BYTE buf[512];
                 if (GetRawInputData(reinterpret_cast<HRAWINPUT>(lParam), RID_INPUT, buf, &size, sizeof(RAWINPUTHEADER)) == size) {
                     auto* raw = reinterpret_cast<RAWINPUT*>(buf);
                     if (raw->header.dwType == RIM_TYPEMOUSE) {
-                        g_yaw += static_cast<float>(raw->data.mouse.lLastX) * 0.0022f;
-                        g_pitch += static_cast<float>(raw->data.mouse.lLastY) * 0.0022f;
-                        if (g_pitch > 1.2f) g_pitch = 1.2f;
-                        if (g_pitch < -1.2f) g_pitch = -1.2f;
+                        g_yaw += static_cast<float>(raw->data.mouse.lLastX) * 0.0018f;
+                        g_pitch -= static_cast<float>(raw->data.mouse.lLastY) * 0.0018f;
+                        if (g_pitch > 1.1f) g_pitch = 1.1f;
+                        if (g_pitch < -1.1f) g_pitch = -1.1f;
                     }
                 }
             }
@@ -320,8 +351,8 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, LPWSTR, int nCmdShow) {
             std::this_thread::sleep_until(next_frame);
         }
 
-        std::wstring title = L"OpenWarp Sandbox v0.2 | Base Cap: " + std::to_wstring(g_base_fps_cap) +
-                             L" FPS (F8: 30/60) | F7: MFG 1x/2x/3x/4x | F9: Frame Warp | Top-left bars = Multiplier";
+        std::wstring title = L"OpenWarp Sandbox v0.3 | Click: Free Mouse Look (TAB unlock) | F6 Base: " +
+                             std::to_wstring(g_base_fps_cap) + L" FPS | F7: MFG | F9: Warp | F10: HUD";
         SetWindowTextW(hwnd, title.c_str());
     }
 

@@ -33,6 +33,14 @@ float ParseFloat(const std::string& v, float fallback) {
     }
 }
 
+int ParseInt(const std::string& v, int fallback) {
+    try {
+        return std::stoi(v);
+    } catch (...) {
+        return fallback;
+    }
+}
+
 }  // namespace
 
 WarpConfig LoadConfig(const std::wstring& directory) {
@@ -55,7 +63,8 @@ WarpConfig LoadConfig(const std::wstring& directory) {
         std::string key = Trim(line.substr(0, eq));
         std::string val = Trim(line.substr(eq + 1));
 
-        if (key == "enabled") cfg.enabled = ParseBool(val, cfg.enabled);
+        if (key == "mfg_multiplier") cfg.mfg_multiplier = std::clamp(ParseInt(val, cfg.mfg_multiplier), 1, 4);
+        else if (key == "enabled") cfg.enabled = ParseBool(val, cfg.enabled);
         else if (key == "status_indicator") cfg.status_indicator = ParseBool(val, cfg.status_indicator);
         else if (key == "verbose_logging") cfg.verbose_logging = ParseBool(val, cfg.verbose_logging);
         else if (key == "fov_degrees") cfg.fov_degrees = ParseFloat(val, cfg.fov_degrees);

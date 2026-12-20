@@ -1,7 +1,6 @@
-// OpenWarpSandbox — Lightweight 0.5-second-boot DirectX 12 Test App
-// Renders a crisp first-person procedural 3D cyber-grid horizon with mouse-look
-// and a toggleable artificial render delay (F8: 0ms / 35ms / 65ms) so you can
-// A/B test OpenWarp's dxgi.dll Frame Warp latency reduction instantly!
+// OpenWarpSandbox v0.2 — Animated 3D DX12 Benchmark for Multi Frame Gen + Frame Warp
+// Glides continuously through a glowing 3D cyber-corridor with oscillating neon targets
+// so you can IMMEDIATELY see choppy 30 FPS become smooth 90 / 120 FPS with F7 (1x/2x/3x/4x MFG)!
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -25,7 +24,7 @@ namespace {
 
 constexpr UINT kWidth = 1280;
 constexpr UINT kHeight = 720;
-constexpr UINT kFrameCount = 2;
+constexpr UINT kFrameCount = 3;  // Triple-buffered for smooth Multi Frame Gen
 
 const char* kSandboxShader = R"HLSL(
 cbuffer SceneCB : register(b0)
@@ -55,35 +54,40 @@ float4 PSMain(VSOut i) : SV_TARGET
     float2 ndc = i.uv * 2.0 - 1.0;
     float3 dir = normalize(float3(ndc.x * gAspect * 0.8, -ndc.y * 0.8, 1.0));
 
-    // Rotate ray by camera pitch & yaw
     float cp = cos(gPitch), sp = sin(gPitch);
     float3 d1 = float3(dir.x, dir.y * cp - dir.z * sp, dir.y * sp + dir.z * cp);
     float cy = cos(gYaw), sy = sin(gYaw);
     float3 r  = float3(d1.x * cy + d1.z * sy, d1.y, -d1.x * sy + d1.z * cy);
 
-    // Sky gradient
     float3 sky = lerp(float3(0.08, 0.10, 0.16), float3(0.02, 0.03, 0.06), saturate(r.y * 2.0 + 0.2));
     float3 col = sky;
 
-    // Procedural ground grid (y = -1.5)
+    // Continuously gliding forward ground grid (makes 30 FPS vs 90/120 FPS super obvious!)
     if (r.y < -0.005)
     {
         float t = -1.5 / r.y;
-        float2 p = r.xz * t;
+        float2 p = r.xz * t + float2(0.0, gTime * 4.5);
         float2 g = abs(frac(p * 0.5 - 0.5) - 0.5) / max(fwidth(p * 0.5), 0.002);
         float lineVal = 1.0 - min(min(g.x, g.y), 1.0);
-        float fog = exp(-t * 0.035);
-        float3 gridCol = lerp(float3(0.06, 0.08, 0.12), float3(0.79, 0.64, 0.32), lineVal);
+        float fog = exp(-t * 0.03);
+        float3 gridCol = lerp(float3(0.05, 0.07, 0.11), float3(0.82, 0.65, 0.30), lineVal);
         col = lerp(sky, gridCol, fog);
     }
 
-    // Floating reference pillars at compass directions (great for judging warp smoothness)
-    float angle = atan2(r.x, r.z);
-    float pillarBand = abs(frac(angle / 0.785398 + 0.5) - 0.5);
-    if (pillarBand < 0.045 && abs(r.y) < 0.28)
+    // Sweeping vertical neon beacons (oscillating smoothly across the horizon)
+    float angle = atan2(r.x, r.z) + sin(gTime * 1.1) * 0.35;
+    float pillarBand = abs(frac(angle / 0.6283 + 0.5) - 0.5);
+    if (pillarBand < 0.04 && abs(r.y) < 0.30)
     {
-        float glow = smoothstep(0.045, 0.0, pillarBand);
-        col = lerp(col, float3(0.15, 0.82, 0.75), glow * 0.85);
+        float glow = smoothstep(0.04, 0.0, pillarBand);
+        col = lerp(col, float3(0.12, 0.85, 0.78), glow * 0.9);
+    }
+
+    // Sweeping motion-test bar near the bottom (gold bar gliding left-right continuously)
+    float barX = sin(gTime * 2.2) * 0.75;
+    if (abs(ndc.y + 0.65) < 0.055 && abs(ndc.x - barX) < 0.08)
+    {
+        col = float3(0.95, 0.76, 0.32);
     }
 
     // Center crosshair
@@ -104,8 +108,7 @@ struct SceneCB {
 
 float g_yaw = 0.0f;
 float g_pitch = 0.0f;
-int g_sim_lag_ms = 35;  // Start with 35ms simulated heavy GPU lag so OpenWarp effect is obvious
-bool g_mouse_captured = true;
+int g_base_fps_cap = 30;  // Default 30 FPS base so 3x/4x Multi Frame Gen (90/120 FPS) pops immediately!
 
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
@@ -116,9 +119,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             if (wParam == VK_ESCAPE) {
                 PostQuitMessage(0);
             } else if (wParam == VK_F8) {
-                if (g_sim_lag_ms == 0) g_sim_lag_ms = 35;
-                else if (g_sim_lag_ms == 35) g_sim_lag_ms = 65;
-                else g_sim_lag_ms = 0;
+                g_base_fps_cap = (g_base_fps_cap == 30) ? 60 : 30;
             }
             return 0;
         case WM_INPUT: {
@@ -128,8 +129,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 if (GetRawInputData(reinterpret_cast<HRAWINPUT>(lParam), RID_INPUT, buf, &size, sizeof(RAWINPUTHEADER)) == size) {
                     auto* raw = reinterpret_cast<RAWINPUT*>(buf);
                     if (raw->header.dwType == RIM_TYPEMOUSE) {
-                        g_yaw += static_cast<float>(raw->data.mouse.lLastX) * 0.0025f;
-                        g_pitch += static_cast<float>(raw->data.mouse.lLastY) * 0.0025f;
+                        g_yaw += static_cast<float>(raw->data.mouse.lLastX) * 0.0022f;
+                        g_pitch += static_cast<float>(raw->data.mouse.lLastY) * 0.0022f;
                         if (g_pitch > 1.2f) g_pitch = 1.2f;
                         if (g_pitch < -1.2f) g_pitch = -1.2f;
                     }
@@ -156,7 +157,7 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, LPWSTR, int nCmdShow) {
     AdjustWindowRect(&rc, WS_OVERLAPPEDWINDOW, FALSE);
     HWND hwnd = CreateWindowExW(
         0, wc.lpszClassName,
-        L"OpenWarp DX12 Sandbox | F8: Cycle Lag (0/35/65ms) | F9: Toggle Frame Warp | ESC: Quit",
+        L"OpenWarp Sandbox v0.2 | Base: 30 FPS (F8: 30/60) | F7: MFG 1x/2x/3x/4x | F9: Frame Warp",
         WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT,
         rc.right - rc.left, rc.bottom - rc.top, nullptr, nullptr, hinst, nullptr);
 
@@ -255,6 +256,7 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, LPWSTR, int nCmdShow) {
     UINT64 fence_val = 0;
 
     auto start_time = std::chrono::steady_clock::now();
+    auto next_frame = std::chrono::steady_clock::now();
     MSG msg{};
     while (msg.message != WM_QUIT) {
         while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
@@ -262,16 +264,12 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, LPWSTR, int nCmdShow) {
             DispatchMessageW(&msg);
         }
 
-        // Snapshot camera at start of frame, then simulate heavy render lag
+        auto frame_start = std::chrono::steady_clock::now();
         SceneCB cb{
             g_yaw, g_pitch,
-            std::chrono::duration<float>(std::chrono::steady_clock::now() - start_time).count(),
+            std::chrono::duration<float>(frame_start - start_time).count(),
             static_cast<float>(kWidth) / static_cast<float>(kHeight)
         };
-
-        if (g_sim_lag_ms > 0) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(g_sim_lag_ms));
-        }
 
         UINT idx = swapchain->GetCurrentBackBufferIndex();
         alloc->Reset();
@@ -314,9 +312,16 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, LPWSTR, int nCmdShow) {
             WaitForSingleObject(fence_event, INFINITE);
         }
 
-        std::wstring title = L"OpenWarp DX12 Sandbox | Simulated Render Lag: " +
-                             std::to_wstring(g_sim_lag_ms) +
-                             L"ms (F8 cycle) | F9: Toggle Frame Warp | ESC: Quit";
+        // Maintain target Base Game FPS (30 or 60) cleanly
+        auto target_us = std::chrono::microseconds(1000000 / g_base_fps_cap);
+        next_frame = frame_start + target_us;
+        auto now = std::chrono::steady_clock::now();
+        if (now < next_frame) {
+            std::this_thread::sleep_until(next_frame);
+        }
+
+        std::wstring title = L"OpenWarp Sandbox v0.2 | Base Cap: " + std::to_wstring(g_base_fps_cap) +
+                             L" FPS (F8: 30/60) | F7: MFG 1x/2x/3x/4x | F9: Frame Warp | Top-left bars = Multiplier";
         SetWindowTextW(hwnd, title.c_str());
     }
 

@@ -6,10 +6,12 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 
 #include "../common/config.h"
 #include "../common/logger.h"
@@ -68,26 +70,34 @@ void EnsureRealDxgiLoaded() {
 
         g_config = LoadConfig(g_module_dir);
         Logger::Init(g_module_dir, g_config.verbose_logging);
-        Logger::Info("OpenWarp dxgi.dll proxy loaded. Real System32\\dxgi.dll = " +
+        Logger::Info("OpenWarp v0.2 dxgi.dll proxy loaded. Real System32\\dxgi.dll = " +
                      std::string(g_real_dxgi ? "OK" : "FAILED"));
+        Logger::Info("Initial config: MFG=" + std::to_string(g_config.mfg_multiplier) +
+                     "x, FrameWarp=" + std::string(g_config.enabled ? "ON" : "OFF"));
         g_mouse.Start();
     });
 }
 
 void PollHotkeys() {
+    static bool prev_f7 = false;
     static bool prev_f9 = false;
     static bool prev_f10 = false;
     static bool prev_pgup = false;
     static bool prev_pgdn = false;
 
+    bool f7 = (GetAsyncKeyState(VK_F7) & 0x8000) != 0;
     bool f9 = (GetAsyncKeyState(VK_F9) & 0x8000) != 0;
     bool f10 = (GetAsyncKeyState(VK_F10) & 0x8000) != 0;
     bool pgup = (GetAsyncKeyState(VK_PRIOR) & 0x8000) != 0;
     bool pgdn = (GetAsyncKeyState(VK_NEXT) & 0x8000) != 0;
 
+    if (f7 && !prev_f7) {
+        g_config.mfg_multiplier = (g_config.mfg_multiplier % 4) + 1;  // 1x -> 2x -> 3x -> 4x -> 1x
+        Logger::Info("Hotkey F7 -> Multi Frame Gen = " + std::to_string(g_config.mfg_multiplier) + "x");
+    }
     if (f9 && !prev_f9) {
         g_config.enabled = !g_config.enabled;
-        Logger::Info(std::string("Hotkey F9 -> Frame Warp ") + (g_config.enabled ? "ENABLED" : "PAUSED"));
+        Logger::Info(std::string("Hotkey F9 -> Reflex-2 Frame Warp ") + (g_config.enabled ? "ENABLED" : "PAUSED"));
     }
     if (f10 && !prev_f10) {
         g_config.status_indicator = !g_config.status_indicator;
@@ -105,17 +115,18 @@ void PollHotkeys() {
         Logger::Info("Hotkey PageDown -> sensitivity = " + std::to_string(g_config.sensitivity_x));
     }
 
+    prev_f7 = f7;
     prev_f9 = f9;
     prev_f10 = f10;
     prev_pgup = pgup;
     prev_pgdn = pgdn;
 }
 
-// COM wrapper around IDXGISwapChain4 that executes Frame Warp right before Present()
 class OpenWarpSwapChain final : public IDXGISwapChain4 {
 public:
     OpenWarpSwapChain(IDXGISwapChain* real, ID3D12CommandQueue* queue)
-        : real_(real), queue_(queue) {
+        : real_(real), queue_(queue), last_real_present_(std::chrono::steady_clock::now()),
+          last_log_time_(std::chrono::steady_clock::now()) {
         if (real_) real_->AddRef();
         if (queue_) {
             queue_->AddRef();
@@ -126,7 +137,7 @@ public:
                 pipeline_.Initialize(device.Get(), queue_);
             }
         }
-        Logger::Info("OpenWarpSwapChain attached to DX12 swapchain.");
+        Logger::Info("OpenWarpSwapChain v0.2 attached to DX12 swapchain.");
     }
 
     ~OpenWarpSwapChain() {
@@ -170,28 +181,20 @@ public:
 
     // IDXGISwapChain
     HRESULT STDMETHODCALLTYPE Present(UINT SyncInterval, UINT Flags) override {
-        if ((Flags & DXGI_PRESENT_TEST) == 0) {
-            ApplyFrameWarp();
+        if ((Flags & DXGI_PRESENT_TEST) != 0) {
+            return real_->Present(SyncInterval, Flags);
         }
-        return real_->Present(SyncInterval, Flags);
+        return ExecuteMfgAndPresent(SyncInterval, Flags, nullptr);
     }
 
-    HRESULT STDMETHODCALLTYPE GetBuffer(UINT Buffer, REFIID riid, void** ppSurface) override {
-        return real_->GetBuffer(Buffer, riid, ppSurface);
-    }
-    HRESULT STDMETHODCALLTYPE SetFullscreenState(BOOL Fullscreen, IDXGIOutput* pTarget) override {
-        return real_->SetFullscreenState(Fullscreen, pTarget);
-    }
-    HRESULT STDMETHODCALLTYPE GetFullscreenState(BOOL* pFullscreen, IDXGIOutput** ppTarget) override {
-        return real_->GetFullscreenState(pFullscreen, ppTarget);
-    }
+    HRESULT STDMETHODCALLTYPE GetBuffer(UINT Buffer, REFIID riid, void** ppSurface) override { return real_->GetBuffer(Buffer, riid, ppSurface); }
+    HRESULT STDMETHODCALLTYPE SetFullscreenState(BOOL Fullscreen, IDXGIOutput* pTarget) override { return real_->SetFullscreenState(Fullscreen, pTarget); }
+    HRESULT STDMETHODCALLTYPE GetFullscreenState(BOOL* pFullscreen, IDXGIOutput** ppTarget) override { return real_->GetFullscreenState(pFullscreen, ppTarget); }
     HRESULT STDMETHODCALLTYPE GetDesc(DXGI_SWAP_CHAIN_DESC* pDesc) override { return real_->GetDesc(pDesc); }
     HRESULT STDMETHODCALLTYPE ResizeBuffers(UINT BufferCount, UINT Width, UINT Height, DXGI_FORMAT NewFormat, UINT SwapChainFlags) override {
         return real_->ResizeBuffers(BufferCount, Width, Height, NewFormat, SwapChainFlags);
     }
-    HRESULT STDMETHODCALLTYPE ResizeTarget(const DXGI_MODE_DESC* pNewTargetParameters) override {
-        return real_->ResizeTarget(pNewTargetParameters);
-    }
+    HRESULT STDMETHODCALLTYPE ResizeTarget(const DXGI_MODE_DESC* pNewTargetParameters) override { return real_->ResizeTarget(pNewTargetParameters); }
     HRESULT STDMETHODCALLTYPE GetContainingOutput(IDXGIOutput** ppOutput) override { return real_->GetContainingOutput(ppOutput); }
     HRESULT STDMETHODCALLTYPE GetFrameStatistics(DXGI_FRAME_STATISTICS* pStats) override { return real_->GetFrameStatistics(pStats); }
     HRESULT STDMETHODCALLTYPE GetLastPresentCount(UINT* pLastPresentCount) override { return real_->GetLastPresentCount(pLastPresentCount); }
@@ -202,10 +205,10 @@ public:
     HRESULT STDMETHODCALLTYPE GetHwnd(HWND* pHwnd) override { return sc3_->GetHwnd(pHwnd); }
     HRESULT STDMETHODCALLTYPE GetCoreWindow(REFIID refiid, void** ppUnk) override { return sc3_->GetCoreWindow(refiid, ppUnk); }
     HRESULT STDMETHODCALLTYPE Present1(UINT SyncInterval, UINT PresentFlags, const DXGI_PRESENT_PARAMETERS* pPresentParameters) override {
-        if ((PresentFlags & DXGI_PRESENT_TEST) == 0) {
-            ApplyFrameWarp();
+        if ((PresentFlags & DXGI_PRESENT_TEST) != 0) {
+            return sc3_->Present1(SyncInterval, PresentFlags, pPresentParameters);
         }
-        return sc3_->Present1(SyncInterval, PresentFlags, pPresentParameters);
+        return ExecuteMfgAndPresent(SyncInterval, PresentFlags, pPresentParameters);
     }
     BOOL STDMETHODCALLTYPE IsTemporaryMonoSupported() override { return sc3_->IsTemporaryMonoSupported(); }
     HRESULT STDMETHODCALLTYPE GetRestrictToOutput(IDXGIOutput** ppRestrictToOutput) override { return sc3_->GetRestrictToOutput(ppRestrictToOutput); }
@@ -239,20 +242,87 @@ public:
     }
 
 private:
-    void ApplyFrameWarp() {
-        PollHotkeys();
+    void ComputeWarpShift(float& sx, float& sy) {
         MouseDelta delta = g_mouse.ConsumeDelta();
-        if (!sc3_) return;
+        sx = std::clamp(delta.dx * g_config.sensitivity_x, -g_config.max_warp_pixels, g_config.max_warp_pixels);
+        sy = std::clamp(delta.dy * g_config.sensitivity_y * (g_config.invert_y ? -1.0f : 1.0f),
+                        -g_config.max_warp_pixels, g_config.max_warp_pixels);
+    }
 
-        float sx = std::clamp(delta.dx * g_config.sensitivity_x, -g_config.max_warp_pixels, g_config.max_warp_pixels);
-        float sy = std::clamp(delta.dy * g_config.sensitivity_y * (g_config.invert_y ? -1.0f : 1.0f),
-                              -g_config.max_warp_pixels, g_config.max_warp_pixels);
+    HRESULT CallRealPresent(UINT sync, UINT flags, const DXGI_PRESENT_PARAMETERS* params) {
+        return params ? sc3_->Present1(sync, flags, params) : real_->Present(sync, flags);
+    }
 
-        UINT idx = sc3_->GetCurrentBackBufferIndex();
-        Microsoft::WRL::ComPtr<ID3D12Resource> backbuffer;
-        if (SUCCEEDED(sc3_->GetBuffer(idx, IID_PPV_ARGS(&backbuffer)))) {
-            pipeline_.Execute(backbuffer.Get(), sx, sy, g_config);
+    HRESULT ExecuteMfgAndPresent(UINT SyncInterval, UINT Flags, const DXGI_PRESENT_PARAMETERS* Params) {
+        PollHotkeys();
+        if (!sc3_) return CallRealPresent(SyncInterval, Flags, Params);
+
+        auto now = std::chrono::steady_clock::now();
+        double dt_ms = std::chrono::duration<double, std::milli>(now - last_real_present_).count();
+        last_real_present_ = now;
+        if (dt_ms > 2.0 && dt_ms < 250.0) {
+            smoothed_base_ms_ = smoothed_base_ms_ * 0.85 + dt_ms * 0.15;
         }
+
+        UINT bb_idx = sc3_->GetCurrentBackBufferIndex();
+        Microsoft::WRL::ComPtr<ID3D12Resource> backbuffer;
+        if (FAILED(sc3_->GetBuffer(bb_idx, IID_PPV_ARGS(&backbuffer)))) {
+            return CallRealPresent(SyncInterval, Flags, Params);
+        }
+
+        // 1. Capture game's real backbuffer and compute GPU Optical Flow from prev -> curr
+        bool can_interpolate = pipeline_.CaptureAndEstimateMotion(backbuffer.Get());
+        int mult = std::clamp(g_config.mfg_multiplier, 1, 4);
+
+        // 2. Multi Frame Generation: synthesize (mult - 1) paced intermediate frames with Frame Warp
+        if (can_interpolate && mult > 1) {
+            double pace_ms = std::clamp((smoothed_base_ms_ / static_cast<double>(mult)) * 0.55, 1.0, 12.0);
+            for (int step = 1; step < mult; ++step) {
+                float alpha = static_cast<float>(step) / static_cast<float>(mult);
+                float sx = 0.0f, sy = 0.0f;
+                ComputeWarpShift(sx, sy);
+
+                UINT gen_idx = sc3_->GetCurrentBackBufferIndex();
+                Microsoft::WRL::ComPtr<ID3D12Resource> gen_bb;
+                if (SUCCEEDED(sc3_->GetBuffer(gen_idx, IID_PPV_ARGS(&gen_bb)))) {
+                    pipeline_.RenderOutputFrame(gen_bb.Get(), alpha, sx, sy, g_config);
+                    CallRealPresent(0, 0, nullptr);
+                    presented_frames_++;
+                }
+                if (pace_ms >= 2.0) {
+                    std::this_thread::sleep_for(std::chrono::microseconds(static_cast<int>(pace_ms * 1000.0)));
+                }
+            }
+        }
+
+        // 3. Present the real frame (alpha = 1.0) with fresh Reflex-2-style Frame Warp
+        float sx = 0.0f, sy = 0.0f;
+        ComputeWarpShift(sx, sy);
+        UINT final_idx = sc3_->GetCurrentBackBufferIndex();
+        Microsoft::WRL::ComPtr<ID3D12Resource> final_bb;
+        if (SUCCEEDED(sc3_->GetBuffer(final_idx, IID_PPV_ARGS(&final_bb)))) {
+            pipeline_.RenderOutputFrame(final_bb.Get(), 1.0f, sx, sy, g_config);
+        }
+        pipeline_.CommitFrameHistory();
+
+        HRESULT hr = CallRealPresent(SyncInterval, Flags, Params);
+        real_frames_++;
+        presented_frames_++;
+
+        // Periodic FPS telemetry in OpenWarp.log
+        double since_log = std::chrono::duration<double>(now - last_log_time_).count();
+        if (since_log >= 2.5) {
+            int base_fps = static_cast<int>(std::round(real_frames_ / since_log));
+            int out_fps = static_cast<int>(std::round(presented_frames_ / since_log));
+            Logger::Info("Telemetry -> Base: " + std::to_string(base_fps) +
+                         " FPS | Output: " + std::to_string(out_fps) +
+                         " FPS (" + std::to_string(mult) + "x MFG, Warp=" +
+                         std::string(g_config.enabled ? "ON" : "OFF") + ")");
+            real_frames_ = 0;
+            presented_frames_ = 0;
+            last_log_time_ = now;
+        }
+        return hr;
     }
 
     std::atomic<ULONG> ref_count_{1};
@@ -261,9 +331,14 @@ private:
     Microsoft::WRL::ComPtr<IDXGISwapChain4> sc4_;
     ID3D12CommandQueue* queue_ = nullptr;
     WarpPipeline pipeline_;
+
+    std::chrono::steady_clock::time_point last_real_present_;
+    std::chrono::steady_clock::time_point last_log_time_;
+    double smoothed_base_ms_ = 33.3;
+    int real_frames_ = 0;
+    int presented_frames_ = 0;
 };
 
-// COM wrapper around IDXGIFactory7 to intercept DX12 SwapChain creation
 class OpenWarpFactory final : public IDXGIFactory7 {
 public:
     explicit OpenWarpFactory(IDXGIFactory* real) : real_(real) {
@@ -277,10 +352,7 @@ public:
     }
 
     ~OpenWarpFactory() {
-        f7_.Reset();
-        f6_.Reset();
-        f4_.Reset();
-        f2_.Reset();
+        f7_.Reset(); f6_.Reset(); f4_.Reset(); f2_.Reset();
         if (real_) real_->Release();
     }
 
@@ -309,13 +381,10 @@ public:
         return r;
     }
 
-    // IDXGIObject
     HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID n, UINT s, const void* d) override { return real_->SetPrivateData(n, s, d); }
     HRESULT STDMETHODCALLTYPE SetPrivateDataInterface(REFGUID n, const IUnknown* u) override { return real_->SetPrivateDataInterface(n, u); }
     HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID n, UINT* s, void* d) override { return real_->GetPrivateData(n, s, d); }
     HRESULT STDMETHODCALLTYPE GetParent(REFIID riid, void** p) override { return real_->GetParent(riid, p); }
-
-    // IDXGIFactory
     HRESULT STDMETHODCALLTYPE EnumAdapters(UINT Adapter, IDXGIAdapter** ppAdapter) override { return real_->EnumAdapters(Adapter, ppAdapter); }
     HRESULT STDMETHODCALLTYPE MakeWindowAssociation(HWND WindowHandle, UINT Flags) override { return real_->MakeWindowAssociation(WindowHandle, Flags); }
     HRESULT STDMETHODCALLTYPE GetWindowAssociation(HWND* pWindowHandle) override { return real_->GetWindowAssociation(pWindowHandle); }
@@ -332,12 +401,8 @@ public:
         return hr;
     }
     HRESULT STDMETHODCALLTYPE CreateSoftwareAdapter(HMODULE Module, IDXGIAdapter** ppAdapter) override { return real_->CreateSoftwareAdapter(Module, ppAdapter); }
-
-    // IDXGIFactory1
     HRESULT STDMETHODCALLTYPE EnumAdapters1(UINT Adapter, IDXGIAdapter1** ppAdapter) override { return f2_->EnumAdapters1(Adapter, ppAdapter); }
     BOOL STDMETHODCALLTYPE IsCurrent() override { return f2_->IsCurrent(); }
-
-    // IDXGIFactory2
     BOOL STDMETHODCALLTYPE IsWindowedStereoEnabled() override { return f2_->IsWindowedStereoEnabled(); }
     HRESULT STDMETHODCALLTYPE CreateSwapChainForHwnd(IUnknown* pDevice, HWND hWnd, const DXGI_SWAP_CHAIN_DESC1* pDesc,
                                                      const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* pFullscreenDesc,
@@ -368,15 +433,9 @@ public:
                                                             IDXGIOutput* pRestrictToOutput, IDXGISwapChain1** ppSwapChain) override {
         return f2_->CreateSwapChainForComposition(pDevice, pDesc, pRestrictToOutput, ppSwapChain);
     }
-
-    // IDXGIFactory3
     UINT STDMETHODCALLTYPE GetCreationFlags() override { return f4_->GetCreationFlags(); }
-
-    // IDXGIFactory4
     HRESULT STDMETHODCALLTYPE EnumAdapterByLuid(LUID AdapterLuid, REFIID riid, void** ppvAdapter) override { return f4_->EnumAdapterByLuid(AdapterLuid, riid, ppvAdapter); }
     HRESULT STDMETHODCALLTYPE EnumWarpAdapter(REFIID riid, void** ppvAdapter) override { return f4_->EnumWarpAdapter(riid, ppvAdapter); }
-
-    // IDXGIFactory5
     HRESULT STDMETHODCALLTYPE CheckFeatureSupport(DXGI_FEATURE Feature, void* pFeatureSupportData, UINT FeatureSupportDataSize) override {
         Microsoft::WRL::ComPtr<IDXGIFactory5> f5;
         if (SUCCEEDED(real_->QueryInterface(IID_PPV_ARGS(&f5)))) {
@@ -384,13 +443,9 @@ public:
         }
         return E_NOINTERFACE;
     }
-
-    // IDXGIFactory6
     HRESULT STDMETHODCALLTYPE EnumAdapterByGpuPreference(UINT Adapter, DXGI_GPU_PREFERENCE GpuPreference, REFIID riid, void** ppvAdapter) override {
         return f6_ ? f6_->EnumAdapterByGpuPreference(Adapter, GpuPreference, riid, ppvAdapter) : E_NOINTERFACE;
     }
-
-    // IDXGIFactory7
     HRESULT STDMETHODCALLTYPE RegisterAdaptersChangedEvent(HANDLE hEvent, DWORD* pdwCookie) override {
         return f7_ ? f7_->RegisterAdaptersChangedEvent(hEvent, pdwCookie) : E_NOINTERFACE;
     }

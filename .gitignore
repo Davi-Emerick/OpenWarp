@@ -1,0 +1,6 @@
+build/
+*.log
+*.pdb
+*.ilk
+.vs/
+CMakeUserPresets.json

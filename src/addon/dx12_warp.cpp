@@ -2,10 +2,12 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <d3dcompiler.h>
 #include <string>
 
 #pragma comment(lib, "d3d12.lib")
+#pragma comment(lib, "dxgi.lib")
 #pragma comment(lib, "d3dcompiler.lib")
 
 namespace openwarp {
@@ -13,6 +15,36 @@ namespace openwarp {
 namespace {
 
 constexpr float kPi = 3.14159265359f;
+
+// Row-major 4x4 perspective matrix (DX12 row-vector convention: clip = world * V * P)
+void BuildPerspectiveLH(float out[16], float fov_y_rad, float aspect, float zn, float zf) {
+    std::memset(out, 0, sizeof(float) * 16);
+    float y_scale = 1.0f / std::tan(fov_y_rad * 0.5f);
+    float x_scale = y_scale / aspect;
+    out[0]  = x_scale;
+    out[5]  = y_scale;
+    out[10] = zf / (zf - zn);
+    out[11] = 1.0f;
+    out[14] = (-zn * zf) / (zf - zn);
+}
+
+void BuildIdentity(float out[16]) {
+    std::memset(out, 0, sizeof(float) * 16);
+    out[0] = out[5] = out[10] = out[15] = 1.0f;
+}
+
+// WorldToView for pure camera rotation (yaw around Y, pitch around X)
+void BuildYawPitchView(float out[16], float yaw, float pitch) {
+    float cy = std::cos(yaw), sy = std::sin(yaw);
+    float cp = std::cos(pitch), sp = std::sin(pitch);
+
+    // Row-major R_y(-yaw) * R_x(-pitch)
+    std::memset(out, 0, sizeof(float) * 16);
+    out[0]  =  cy;       out[1]  = sy * sp;  out[2]  = -sy * cp; out[3]  = 0.0f;
+    out[4]  =  0.0f;     out[5]  = cp;       out[6]  =  sp;      out[7]  = 0.0f;
+    out[8]  =  sy;       out[9]  = -cy * sp; out[10] =  cy * cp; out[11] = 0.0f;
+    out[12] =  0.0f;     out[13] = 0.0f;     out[14] =  0.0f;    out[15] = 1.0f;
+}
 
 const char* kWarpShaderHLSL = R"HLSL(
 cbuffer OpenWarpCB : register(b0)
@@ -23,8 +55,8 @@ cbuffer OpenWarpCB : register(b0)
     float  gShiftY;
     float  gTanHalfFovX;
     float  gTanHalfFovY;
-    float  gZoomScale;     // 1.0 = fullscreen, 0.5..0.95 = zoom out to inspect edges
-    uint   gFlags;         // bit0: enabled, bit1: edge_blur, bit2: highlight_oob
+    float  gZoomScale;
+    uint   gFlags;
 };
 
 Texture2D<float4>   gSourceTex : register(t0);
@@ -59,7 +91,6 @@ void CSMain(uint3 dtid : SV_DispatchThreadID)
     float2 ndc = (pixelPos + 0.5) / dims * 2.0 - 1.0;
     float2 zoomedNdc = ndc / max(gZoomScale, 0.40);
 
-    // Draw crisp gold viewport frame when zoomed out so warped boundaries are unmistakable
     if (gZoomScale < 0.995)
     {
         float2 edge = abs(zoomedNdc);
@@ -128,13 +159,8 @@ void CSMain(uint3 dtid : SV_DispatchThreadID)
 )HLSL";
 
 struct OpenWarpCB {
-    UINT width;
-    UINT height;
-    float shift_x;
-    float shift_y;
-    float tan_half_fov_x;
-    float tan_half_fov_y;
-    float zoom_scale;
+    UINT width, height;
+    float shift_x, shift_y, tan_half_fov_x, tan_half_fov_y, zoom_scale;
     UINT flags;
 };
 
@@ -174,11 +200,37 @@ D3D12_RESOURCE_BARRIER Barrier(ID3D12Resource* res, D3D12_RESOURCE_STATES before
 
 }  // namespace
 
+void Dx12WarpEngine::InitLatewarpIfAvailable(ID3D12Device* dev, Telemetry& stats) {
+    if (latewarp_attempted_) return;
+    latewarp_attempted_ = true;
+
+    if (feature_dir_.empty()) {
+        stats.engine_name = "OpenWarp HLSL (no feature dir)";
+        return;
+    }
+
+    LUID luid = dev->GetAdapterLuid();
+    Microsoft::WRL::ComPtr<IDXGIFactory4> factory;
+    Microsoft::WRL::ComPtr<IDXGIAdapter> adapter;
+    if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))) &&
+        SUCCEEDED(factory->EnumAdapterByLuid(luid, IID_PPV_ARGS(&adapter)))) {
+        if (latewarp_.init(dev, adapter.Get(), feature_dir_, feature_dir_)) {
+            stats.using_latewarp = true;
+            stats.engine_name = "NVIDIA Reflex 2 (nvngx_latewarp.dll)";
+            return;
+        }
+    }
+    stats.using_latewarp = false;
+    stats.engine_name = "OpenWarp HLSL (Fallback)";
+}
+
 bool Dx12WarpEngine::InitPipeline(ID3D12Device* dev, Telemetry& stats) {
     if (ready_) return true;
 
+    InitLatewarpIfAvailable(dev, stats);
+
     Microsoft::WRL::ComPtr<ID3DBlob> cs, err, sig;
-    if (FAILED(D3DCompile(kWarpShaderHLSL, strlen(kWarpShaderHLSL), "openwarp_v2.hlsl", nullptr, nullptr,
+    if (FAILED(D3DCompile(kWarpShaderHLSL, strlen(kWarpShaderHLSL), "openwarp_v3.hlsl", nullptr, nullptr,
                           "CSMain", "cs_5_1", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &cs, &err))) {
         stats.gpu_status = "ERROR: HLSL compile failed";
         return false;
@@ -197,28 +249,16 @@ bool Dx12WarpEngine::InitPipeline(ID3D12Device* dev, Telemetry& stats) {
     params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
 
     D3D12_ROOT_SIGNATURE_DESC rs_desc{2, params, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
-    if (FAILED(D3D12SerializeRootSignature(&rs_desc, D3D_ROOT_SIGNATURE_VERSION_1, &sig, &err))) {
-        stats.gpu_status = "ERROR: RootSignature serialize failed";
-        return false;
-    }
-    if (FAILED(dev->CreateRootSignature(0, sig->GetBufferPointer(), sig->GetBufferSize(), IID_PPV_ARGS(&root_sig_)))) {
-        stats.gpu_status = "ERROR: CreateRootSignature failed";
-        return false;
-    }
+    if (FAILED(D3D12SerializeRootSignature(&rs_desc, D3D_ROOT_SIGNATURE_VERSION_1, &sig, &err))) return false;
+    if (FAILED(dev->CreateRootSignature(0, sig->GetBufferPointer(), sig->GetBufferSize(), IID_PPV_ARGS(&root_sig_)))) return false;
 
     D3D12_COMPUTE_PIPELINE_STATE_DESC pso_desc{};
     pso_desc.pRootSignature = root_sig_.Get();
     pso_desc.CS = {cs->GetBufferPointer(), cs->GetBufferSize()};
-    if (FAILED(dev->CreateComputePipelineState(&pso_desc, IID_PPV_ARGS(&pso_)))) {
-        stats.gpu_status = "ERROR: CreateComputePipelineState failed";
-        return false;
-    }
+    if (FAILED(dev->CreateComputePipelineState(&pso_desc, IID_PPV_ARGS(&pso_)))) return false;
 
     D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 2, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
-    if (FAILED(dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&heap_)))) {
-        stats.gpu_status = "ERROR: CreateDescriptorHeap failed";
-        return false;
-    }
+    if (FAILED(dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&heap_)))) return false;
 
     for (UINT i = 0; i < kRingSize; ++i) {
         if (FAILED(dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocs_[i])))) return false;
@@ -238,12 +278,13 @@ bool Dx12WarpEngine::EnsureTextures(ID3D12Device* dev, ID3D12Resource* bb, Telem
     D3D12_RESOURCE_DESC d = bb->GetDesc();
     UINT w = static_cast<UINT>(d.Width);
     UINT h = d.Height;
-    if (src_tex_ && dst_uav_ && width_ == w && height_ == h && format_ == d.Format) {
+    if (src_tex_ && dst_uav_ && flat_depth_tex_ && width_ == w && height_ == h && format_ == d.Format) {
         return true;
     }
 
     src_tex_.Reset();
     dst_uav_.Reset();
+    flat_depth_tex_.Reset();
     ClearFrozenState();
 
     DXGI_FORMAT res_fmt = ToTypeless(d.Format);
@@ -255,18 +296,26 @@ bool Dx12WarpEngine::EnsureTextures(ID3D12Device* dev, ID3D12Resource* bb, Telem
     sd.MipLevels = 1;
     sd.Flags = D3D12_RESOURCE_FLAG_NONE;
     if (FAILED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &sd,
-                                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, nullptr, IID_PPV_ARGS(&src_tex_)))) {
-        stats.gpu_status = "ERROR: src_tex creation failed";
-        return false;
-    }
+                                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, nullptr, IID_PPV_ARGS(&src_tex_)))) return false;
 
     D3D12_RESOURCE_DESC ud = sd;
+    ud.Format = view_fmt;  // Concrete UAV-compatible format for both HLSL & NVIDIA Latewarp
     ud.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
     if (FAILED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &ud,
-                                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&dst_uav_)))) {
-        stats.gpu_status = "ERROR: dst_uav creation failed";
-        return false;
-    }
+                                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&dst_uav_)))) return false;
+
+    // Fallback R32_FLOAT flat depth buffer (cleared to far plane) when game depth isn't bound
+    D3D12_RESOURCE_DESC dd{};
+    dd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    dd.Width = w;
+    dd.Height = h;
+    dd.DepthOrArraySize = 1;
+    dd.MipLevels = 1;
+    dd.Format = DXGI_FORMAT_R32_FLOAT;
+    dd.SampleDesc.Count = 1;
+    dd.Flags = D3D12_RESOURCE_FLAG_NONE;
+    if (FAILED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &dd,
+                                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, nullptr, IID_PPV_ARGS(&flat_depth_tex_)))) return false;
 
     UINT inc = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     D3D12_CPU_DESCRIPTOR_HANDLE cpu = heap_->GetCPUDescriptorHandleForHeapStart();
@@ -294,6 +343,7 @@ bool Dx12WarpEngine::EnsureTextures(ID3D12Device* dev, ID3D12Resource* bb, Telem
 bool Dx12WarpEngine::ExecuteOnBackbuffer(ID3D12Device* dev,
                                          ID3D12CommandQueue* queue,
                                          ID3D12Resource* backbuffer,
+                                         ID3D12Resource* scene_depth_nullable,
                                          float raw_dx,
                                          float raw_dy,
                                          const AddonSettings& cfg,
@@ -302,7 +352,6 @@ bool Dx12WarpEngine::ExecuteOnBackbuffer(ID3D12Device* dev,
     if (!InitPipeline(dev, stats)) return false;
     if (!EnsureTextures(dev, backbuffer, stats)) return false;
 
-    // Wait only on the allocator from 3 frames ago (already done -> 0.00ms GPU stall!)
     UINT slot = ring_idx_;
     ring_idx_ = (ring_idx_ + 1) % kRingSize;
     if (fence_vals_[slot] != 0 && fence_->GetCompletedValue() < fence_vals_[slot]) {
@@ -313,7 +362,7 @@ bool Dx12WarpEngine::ExecuteOnBackbuffer(ID3D12Device* dev,
     if (FAILED(allocs_[slot]->Reset())) return false;
     if (FAILED(cmd_list_->Reset(allocs_[slot].Get(), pso_.Get()))) return false;
 
-    // 1. Copy backbuffer (PRESENT -> COPY_SOURCE) into src_tex_ unless frozen
+    // 1. Copy backbuffer -> src_tex_ unless frozen
     if (!cfg.freeze_frame || !has_frozen_) {
         D3D12_RESOURCE_BARRIER pre[2] = {
             Barrier(backbuffer, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE),
@@ -336,13 +385,16 @@ bool Dx12WarpEngine::ExecuteOnBackbuffer(ID3D12Device* dev,
         cmd_list_->ResourceBarrier(1, &b);
     }
 
-    // 2. Compute resolution-normalized warp shift
+    // 2. Compute warp shift in pixels & radians
     float res_scale = static_cast<float>(width_) / 1920.0f;
     float scale_x = cfg.sensitivity_x * cfg.draw_ahead * res_scale;
     float scale_y = cfg.sensitivity_y * cfg.draw_ahead * res_scale * (cfg.invert_y ? -1.0f : 1.0f);
 
     float sx = 0.0f, sy = 0.0f;
-    if (cfg.freeze_frame) {
+    if (cfg.test_shift_80px) {
+        sx = 80.0f;
+        sy = 0.0f;
+    } else if (cfg.freeze_frame) {
         frozen_accum_x_ = std::clamp(frozen_accum_x_ + raw_dx * scale_x, -cfg.max_warp_px * 3.0f, cfg.max_warp_px * 3.0f);
         frozen_accum_y_ = std::clamp(frozen_accum_y_ + raw_dy * scale_y, -cfg.max_warp_px * 3.0f, cfg.max_warp_px * 3.0f);
         sx = frozen_accum_x_;
@@ -354,27 +406,65 @@ bool Dx12WarpEngine::ExecuteOnBackbuffer(ID3D12Device* dev,
     stats.last_shift_x = sx;
     stats.last_shift_y = sy;
 
-    // 3. Dispatch Frame Warp Compute Shader
-    float fov_rad = cfg.fov_degrees * (kPi / 180.0f);
-    float tan_x = std::tan(fov_rad * 0.5f);
+    float fov_x_rad = cfg.fov_degrees * (kPi / 180.0f);
+    float tan_x = std::tan(fov_x_rad * 0.5f);
     float aspect = static_cast<float>(width_) / static_cast<float>(height_ > 0 ? height_ : 1);
+    float tan_y = tan_x / aspect;
+    float fov_y_rad = 2.0f * std::atan(tan_y);
+    float zoom = std::clamp(cfg.zoom_out_pct / 100.0f, 0.40f, 1.0f);
 
-    OpenWarpCB cb{};
-    cb.width = width_;
-    cb.height = height_;
-    cb.shift_x = sx;
-    cb.shift_y = sy;
-    cb.tan_half_fov_x = tan_x;
-    cb.tan_half_fov_y = tan_x / aspect;
-    cb.zoom_scale = cfg.zoom_out;
-    cb.flags = (cfg.enabled ? 1u : 0u) | (cfg.edge_blur ? 2u : 0u) | (cfg.highlight_oob ? 4u : 0u);
+    // 3. Dispatch REAL NVIDIA Reflex 2 (nvngx_latewarp.dll) when enabled & available!
+    bool ran_latewarp = false;
+    if (cfg.use_nvidia_latewarp && latewarp_.ready() && !cfg.highlight_oob) {
+        float ren_v[16], ren_p[16], tgt_v[16], tgt_p[16];
+        BuildIdentity(ren_v);
+        BuildPerspectiveLH(ren_p, fov_y_rad, aspect, 0.1f, 1000.0f);
 
-    ID3D12DescriptorHeap* heaps[] = {heap_.Get()};
-    cmd_list_->SetDescriptorHeaps(1, heaps);
-    cmd_list_->SetComputeRootSignature(root_sig_.Get());
-    cmd_list_->SetComputeRoot32BitConstants(0, sizeof(OpenWarpCB) / 4, &cb, 0);
-    cmd_list_->SetComputeRootDescriptorTable(1, heap_->GetGPUDescriptorHandleForHeapStart());
-    cmd_list_->Dispatch((width_ + 7) / 8, (height_ + 7) / 8, 1);
+        float yaw_rad = (sx / static_cast<float>(width_)) * (2.0f * tan_x);
+        float pitch_rad = (sy / static_cast<float>(height_)) * (2.0f * tan_y);
+        BuildYawPitchView(tgt_v, yaw_rad, pitch_rad);
+
+        // Zoom Out widens target projection FOV (exact reflex2-warp-lab technique!)
+        float tgt_fov_y = 2.0f * std::atan(tan_y / zoom);
+        BuildPerspectiveLH(tgt_p, tgt_fov_y, aspect, 0.1f, 1000.0f);
+
+        WarpInputs in{};
+        in.hudless = src_tex_.Get();
+        in.depth = scene_depth_nullable ? scene_depth_nullable : flat_depth_tex_.Get();
+        in.output = dst_uav_.Get();
+        in.width = width_;
+        in.height = height_;
+        in.depthInverted = (scene_depth_nullable != nullptr);
+        in.renderedWorldToView = ren_v;
+        in.renderedViewToClip = ren_p;
+        in.targetWorldToView = tgt_v;
+        in.targetViewToClip = tgt_p;
+
+        bool unwarped = (!cfg.enabled && !cfg.test_shift_80px && zoom >= 0.995f);
+        ran_latewarp = latewarp_.evaluate(cmd_list_.Get(), in, unwarped);
+        stats.using_latewarp = ran_latewarp;
+        stats.depth_captured = (scene_depth_nullable != nullptr);
+        if (ran_latewarp) {
+            stats.engine_name = "NVIDIA Reflex 2 (nvngx_latewarp.dll)";
+        }
+    }
+
+    // Fallback to OpenWarp HLSL Compute Shader (or when Magenta OOB debug is enabled)
+    if (!ran_latewarp) {
+        OpenWarpCB cb{
+            width_, height_, sx, sy, tan_x, tan_y, zoom,
+            ((cfg.enabled || cfg.test_shift_80px) ? 1u : 0u) | (cfg.edge_blur ? 2u : 0u) | (cfg.highlight_oob ? 4u : 0u)
+        };
+        ID3D12DescriptorHeap* heaps[] = {heap_.Get()};
+        cmd_list_->SetDescriptorHeaps(1, heaps);
+        cmd_list_->SetComputeRootSignature(root_sig_.Get());
+        cmd_list_->SetPipelineState(pso_.Get());
+        cmd_list_->SetComputeRoot32BitConstants(0, sizeof(OpenWarpCB) / 4, &cb, 0);
+        cmd_list_->SetComputeRootDescriptorTable(1, heap_->GetGPUDescriptorHandleForHeapStart());
+        cmd_list_->Dispatch((width_ + 7) / 8, (height_ + 7) / 8, 1);
+        stats.using_latewarp = false;
+        stats.engine_name = cfg.highlight_oob ? "OpenWarp HLSL (Edge Inspector)" : "OpenWarp HLSL";
+    }
 
     // 4. Copy warped output back to backbuffer and restore states
     auto b_uav = Barrier(dst_uav_.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
@@ -399,6 +489,8 @@ bool Dx12WarpEngine::ExecuteOnBackbuffer(ID3D12Device* dev,
 }
 
 void Dx12WarpEngine::Reset() {
+    latewarp_.shutdown();
+    latewarp_attempted_ = false;
     if (fence_event_) {
         CloseHandle(fence_event_);
         fence_event_ = nullptr;
@@ -409,6 +501,7 @@ void Dx12WarpEngine::Reset() {
         allocs_[i].Reset();
         fence_vals_[i] = 0;
     }
+    flat_depth_tex_.Reset();
     dst_uav_.Reset();
     src_tex_.Reset();
     heap_.Reset();

@@ -1,5 +1,6 @@
 build/
 deps/
+runtime/
 *.log
 *.pdb
 *.ilk

@@ -5,22 +5,28 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 add_compile_definitions(NOMINMAX)
 
-# 1. OpenWarp ReShade 6.8.0 Add-on (OpenWarp.addon64) — Recommended!
-#    Zero FPS stalls, Dear ImGui HUD + Frametime ms graph + Zoom-Out Warp Inspector.
+# 1. OpenWarp ReShade 6.8.0 Add-on (OpenWarp.addon64) — Real NVIDIA Reflex 2 + HLSL Fallback!
+set(NGX_SDK_DIR "${CMAKE_SOURCE_DIR}/../reference/reflex2-warp-lab/deps/Streamline/external/ngx-sdk")
 if(EXISTS "${CMAKE_SOURCE_DIR}/deps/reshade/include/reshade.hpp" AND
-   EXISTS "${CMAKE_SOURCE_DIR}/deps/imgui/imgui.h")
+   EXISTS "${CMAKE_SOURCE_DIR}/deps/imgui/imgui.h" AND
+   EXISTS "${NGX_SDK_DIR}/include/nvsdk_ngx.h")
     add_library(OpenWarpAddon SHARED
         src/addon/openwarp_addon.cpp
         src/addon/dx12_warp.cpp
         src/addon/hud_ui.cpp
+        src/latewarp/latewarp.cpp
         src/input/raw_mouse.cpp
         src/common/logger.cpp
     )
     target_include_directories(OpenWarpAddon PRIVATE
         "${CMAKE_SOURCE_DIR}/deps/reshade/include"
         "${CMAKE_SOURCE_DIR}/deps/imgui"
+        "${NGX_SDK_DIR}/include"
     )
-    target_link_libraries(OpenWarpAddon PRIVATE d3d12 d3dcompiler user32)
+    target_link_libraries(OpenWarpAddon PRIVATE
+        "${NGX_SDK_DIR}/lib/Windows_x86_64/nvsdk_ngx_d.lib"
+        d3d12 dxgi d3dcompiler user32 advapi32
+    )
     set_target_properties(OpenWarpAddon PROPERTIES
         OUTPUT_NAME "OpenWarp"
         SUFFIX ".addon64"

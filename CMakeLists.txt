@@ -11,6 +11,8 @@ if(EXISTS "${CMAKE_SOURCE_DIR}/deps/reshade/include/reshade.hpp" AND
    EXISTS "${CMAKE_SOURCE_DIR}/deps/imgui/imgui.h")
     add_library(OpenWarpAddon SHARED
         src/addon/openwarp_addon.cpp
+        src/addon/dx12_warp.cpp
+        src/addon/hud_ui.cpp
         src/input/raw_mouse.cpp
         src/common/logger.cpp
     )

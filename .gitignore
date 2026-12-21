@@ -1,8 +1,15 @@
 build/
 deps/
 runtime/
+*.addon64
+*.dll
+*.exe
 *.log
 *.pdb
 *.ilk
+*.exp
+*.lib
+*.csv
+*.bmp
 .vs/
 CMakeUserPresets.json
